@@ -241,8 +241,8 @@ app.post("/api/keys", async (req, res) => {
               key_value VARCHAR(50) NOT NULL,
               system_id VARCHAR(100) NOT NULL,
               shop_name VARCHAR(255),
-              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-              expires_at TIMESTAMP NOT NULL,
+              created_at VARCHAR(50),
+              expires_at VARCHAR(50) NOT NULL,
               last_used_at TIMESTAMP
             )
           `);
@@ -255,9 +255,25 @@ app.post("/api/keys", async (req, res) => {
             );
           } catch (e) {}
 
+          const colTypesRes = await client.query(
+            `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'keys' AND column_name IN ('created_at', 'expires_at')`
+          );
+          const colTypes = new Map(
+            colTypesRes.rows.map((r: any) => [r.column_name, String(r.data_type || "").toLowerCase()])
+          );
+          const isCreatedTimestamp =
+            (colTypes.get("created_at") || "").includes("timestamp") ||
+            (colTypes.get("created_at") || "").includes("date");
+          const isExpiresTimestamp =
+            (colTypes.get("expires_at") || "").includes("timestamp") ||
+            (colTypes.get("expires_at") || "").includes("date");
+
+          const extCreatedAt = isCreatedTimestamp ? now : formatDateBR(now);
+          const extExpiresAt = isExpiresTimestamp ? expiresAt : formatDateBR(expiresAt);
+
           await client.query(
-            `INSERT INTO keys (key_value, system_id, shop_name, created_at, expires_at, status) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4, $5)`,
-            [key, targetDb.name, shopName || null, expiresAt, "active"]
+            `INSERT INTO keys (key_value, system_id, shop_name, created_at, expires_at, status) VALUES ($1, $2, $3, $4, $5, $6)`,
+            [key, targetDb.name, shopName || null, extCreatedAt, extExpiresAt, "active"]
           );
         } finally {
           try {
@@ -369,7 +385,11 @@ app.patch("/api/keys/:id", async (req, res) => {
 
 app.post("/api/keys/:id/renew", async (req, res) => {
   const { id } = req.params;
-  const { additionalDays } = req.body;
+  const additionalDays = Number(req.body.additionalDays);
+  if (!Number.isFinite(additionalDays) || additionalDays === 0) {
+    return res.status(400).json({ error: "Quantidade de dias inválida" });
+  }
+
   try {
     const key = await prisma.licenseKey.findUnique({
       where: { id: parseInt(id) },
@@ -388,18 +408,10 @@ app.post("/api/keys/:id/renew", async (req, res) => {
     const baseTime =
       additionalDays > 0 ? Math.max(currentEnd.getTime(), Date.now()) : currentEnd.getTime();
     const newExpiresAt = new Date(baseTime + additionalDays * 24 * 60 * 60 * 1000);
+    const newExpiresAtBR = formatDateBR(newExpiresAt);
 
     const isNowExpired = newExpiresAt.getTime() <= Date.now();
     const finalStatus = isNowExpired ? "expired" : "activated";
-
-    const updated = await prisma.licenseKey.update({
-      where: { id: parseInt(id) },
-      data: {
-        validityDays: newValidityDays,
-        expiresAt: formatDateBR(newExpiresAt),
-        status: finalStatus,
-      },
-    });
 
     if (key.database) {
       const client = new Client({
@@ -410,20 +422,19 @@ app.post("/api/keys/:id/renew", async (req, res) => {
       try {
         await client.connect();
         const extStatus = finalStatus === "expired" ? "expired" : "active";
-        await client.query(
-          `
-          UPDATE keys 
-          SET expires_at = CASE 
-            WHEN $1 > 0 THEN GREATEST(expires_at, CURRENT_TIMESTAMP) + ($1 || ' days')::interval
-            ELSE expires_at + ($1 || ' days')::interval
-          END,
-          status = $2
-          WHERE key_value = $3
-        `,
-          [additionalDays, extStatus, key.key]
+
+        const colInfo = await client.query(
+          `SELECT data_type FROM information_schema.columns WHERE table_name = 'keys' AND column_name = 'expires_at'`
         );
-      } catch (err) {
-        console.error("Failed to sync renewal to external DB", err);
+        const dataType = String(colInfo.rows[0]?.data_type || "").toLowerCase();
+        const isTimestampCol = dataType.includes("timestamp") || dataType.includes("date");
+        const extExpiresValue = isTimestampCol ? newExpiresAt : newExpiresAtBR;
+
+        await client.query(
+          `UPDATE keys SET expires_at = $1, status = $2 WHERE key_value = $3`,
+          [extExpiresValue, extStatus, key.key]
+        );
+        lastSyncMap.set(key.database.id, Date.now());
       } finally {
         try {
           await client.end();
@@ -431,8 +442,18 @@ app.post("/api/keys/:id/renew", async (req, res) => {
       }
     }
 
+    const updated = await prisma.licenseKey.update({
+      where: { id: parseInt(id) },
+      data: {
+        validityDays: newValidityDays,
+        expiresAt: newExpiresAtBR,
+        status: finalStatus,
+      },
+    });
+
     res.json(updated);
   } catch (err: any) {
+    console.error("Failed to renew key:", err);
     res.status(400).json({ error: err.message });
   }
 });
